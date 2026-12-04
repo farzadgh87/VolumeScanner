@@ -2,50 +2,30 @@
 import os
 import json
 import time
-import getpass
 import requests
+
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-
-FOLDER = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(FOLDER, "config.json")
-STATE_FILE = os.path.join(FOLDER, "alerts.json")
 
 SPOT_URL = "https://api.binance.com"
 FUTURES_URL = "https://fapi.binance.com"
 TELEGRAM_URL = "https://api.telegram.org"
 
+TOKEN = os.environ["BOT_TOKEN"]
+CHAT_ID = os.environ["CHAT_ID"]
+
+FOLDER = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(FOLDER, "alerts.json")
+
 session = requests.Session()
 
 
-def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            return json.load(f)
-
-    print("Telegram setup")
-    token = input("Enter your NEW bot token: ").strip()
-    chat_id = input("Telegram Chat ID [75219048]: ").strip() or "75219048"
-
-    config = {"token": token, "chat_id": chat_id}
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f)
-
-    return config
-
-
-config = load_config()
-TOKEN = config["token"]
-CHAT_ID = config["chat_id"]
-
-
 def send_telegram(message):
-    url = f"{TELEGRAM_URL}/bot{TOKEN}/sendMessage"
     try:
         r = requests.post(
-            url,
+            f"{TELEGRAM_URL}/bot{TOKEN}/sendMessage",
             data={"chat_id": CHAT_ID, "text": message},
-            timeout=15
+            timeout=20
         )
         r.raise_for_status()
         return r.json().get("ok", False)
@@ -59,6 +39,7 @@ def get_top_symbols():
 
     for page in (1, 2):
         url = "https://api.coingecko.com/api/v3/coins/markets"
+
         params = {
             "vs_currency": "usd",
             "order": "market_cap_desc",
@@ -71,10 +52,12 @@ def get_top_symbols():
             try:
                 r = session.get(url, params=params, timeout=20)
                 r.raise_for_status()
-                coins = r.json()
-                for coin in coins:
+
+                for coin in r.json():
                     symbols.add(coin["symbol"].upper())
+
                 break
+
             except Exception as e:
                 print("CoinGecko error:", e)
                 time.sleep(10)
@@ -87,34 +70,46 @@ def get_binance_symbols():
     markets = []
 
     print("Getting Binance Spot symbols...")
-    try:
-        data = session.get(
-            SPOT_URL + "/api/v3/exchangeInfo", timeout=30
-        ).json()
 
-        for item in data["symbols"]:
-            if (item["status"] == "TRADING"
+    try:
+        r = session.get(
+            SPOT_URL + "/api/v3/exchangeInfo",
+            timeout=30
+        )
+        r.raise_for_status()
+
+        for item in r.json()["symbols"]:
+            if (
+                item["status"] == "TRADING"
                 and item["quoteAsset"] == "USDT"
                 and item["baseAsset"] in top
-                and item.get("isSpotTradingAllowed", True)):
+                and item.get("isSpotTradingAllowed", True)
+            ):
                 markets.append(("SPOT", item["symbol"]))
+
     except Exception as e:
-        print("Spot exchange error:", e)
+        print("Spot error:", e)
 
     print("Getting Binance Futures symbols...")
-    try:
-        data = session.get(
-            FUTURES_URL + "/fapi/v1/exchangeInfo", timeout=30
-        ).json()
 
-        for item in data["symbols"]:
-            if (item["status"] == "TRADING"
+    try:
+        r = session.get(
+            FUTURES_URL + "/fapi/v1/exchangeInfo",
+            timeout=30
+        )
+        r.raise_for_status()
+
+        for item in r.json()["symbols"]:
+            if (
+                item["status"] == "TRADING"
                 and item["contractType"] == "PERPETUAL"
                 and item["quoteAsset"] == "USDT"
-                and item["baseAsset"] in top):
+                and item["baseAsset"] in top
+            ):
                 markets.append(("FUTURES", item["symbol"]))
+
     except Exception as e:
-        print("Futures exchange error:", e)
+        print("Futures error:", e)
 
     return markets
 
@@ -126,12 +121,13 @@ def load_alerts():
                 return set(json.load(f))
         except Exception:
             pass
+
     return set()
 
 
 def save_alerts(alerts):
     with open(STATE_FILE, "w") as f:
-        json.dump(list(alerts), f)
+        json.dump(sorted(list(alerts)), f)
 
 
 def check_market(market):
@@ -145,13 +141,18 @@ def check_market(market):
     try:
         r = session.get(
             url,
-            params={"symbol": symbol, "interval": "15m", "limit": 22},
-            timeout=15
+            params={
+                "symbol": symbol,
+                "interval": "15m",
+                "limit": 22
+            },
+            timeout=20
         )
         r.raise_for_status()
-        candles = r.json()
 
+        candles = r.json()
         now_ms = int(time.time() * 1000)
+
         closed = [c for c in candles if int(c[6]) < now_ms]
 
         if len(closed) < 21:
@@ -170,11 +171,10 @@ def check_market(market):
         multiple = current_volume / average
 
         if multiple >= 3:
-            candle_time = int(current[0])
             return {
                 "market": market_type,
                 "symbol": symbol,
-                "time": candle_time,
+                "time": int(current[0]),
                 "volume": current_volume,
                 "average": average,
                 "multiple": multiple
@@ -187,12 +187,15 @@ def check_market(market):
 
 
 def scan(markets, alerts):
-    print("\nScanning", len(markets), "markets...")
+    print("Scanning", len(markets), "markets...")
 
     found = 0
 
     with ThreadPoolExecutor(max_workers=20) as executor:
-        futures = [executor.submit(check_market, m) for m in markets]
+        futures = [
+            executor.submit(check_market, market)
+            for market in markets
+        ]
 
         for future in as_completed(futures):
             result = future.result()
@@ -210,7 +213,8 @@ def scan(markets, alerts):
                 continue
 
             candle_time = datetime.fromtimestamp(
-                result["time"] / 1000, timezone.utc
+                result["time"] / 1000,
+                timezone.utc
             ).strftime("%Y-%m-%d %H:%M UTC")
 
             message = (
@@ -237,45 +241,30 @@ def scan(markets, alerts):
 def main():
     print("Checking Telegram connection...")
 
-    test = requests.get(
-        f"{TELEGRAM_URL}/bot{TOKEN}/getMe", timeout=15
+    r = requests.get(
+        f"{TELEGRAM_URL}/bot{TOKEN}/getMe",
+        timeout=20
     )
-    test.raise_for_status()
+    r.raise_for_status()
 
-    if not test.json().get("ok"):
-        print("Telegram token is invalid.")
-        return
+    if not r.json().get("ok"):
+        raise RuntimeError("Invalid Telegram token")
 
-    send_telegram("Volume Spike Scanner: Scanner Started!")
+    print("Telegram connection OK")
 
     print("Loading top 400 cryptocurrencies...")
     markets = get_binance_symbols()
 
     if not markets:
-        print("No Binance markets found. Check internet connection.")
-        return
+        raise RuntimeError("No Binance markets found")
 
     print("Markets loaded:", len(markets))
 
     alerts = load_alerts()
+    scan(markets, alerts)
 
-    while True:
-        scan(markets, alerts)
-
-        now = time.time()
-        wait = 900 - (now % 900) + 10
-
-        print(
-            "Next scan in",
-            int(wait // 60),
-            "minutes."
-        )
-
-        time.sleep(wait)
+    print("One-time scan completed.")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nScanner stopped.")
+    main()
